@@ -1,0 +1,172 @@
+package com.harphere.dialerplaces;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.CursorLoader;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.location.Location;
+import android.location.LocationManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.widget.TextView;
+import java.lang.reflect.Method;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+public final class DialerHook implements IXposedHookLoadPackage {
+    private static final Uri BRIDGE=Uri.parse("content://com.harphere.dialerplaces.search");
+    private static final Uri LEGACY=Uri.parse("content://com.android.dialer.lookup/nearby");
+    private static final String[] COLS={"_id","data2","data3","data1","display_name","photo_id","photo_thumb_uri","lookup","carrier_presence","contact_id","mimetype","sort_key"};
+    private static final String BASE="com.android.dialer.searchfragment.nearbyplaces.";
+    private volatile boolean installed=false;
+    private static void log(String s){XposedBridge.log("DialerPlaces: "+s);}
+    private static Bundle status(Context c){
+        try{return c.getContentResolver().call(BRIDGE,"status",null,null);}catch(Throwable e){return null;}
+    }
+    private static boolean enabled(Context c){
+        Bundle b=status(c);
+        return b!=null && b.getBoolean("enabled") && Settings.System.getInt(c.getContentResolver(),"enable_forward_lookup",1)!=0;
+    }
+    @Override public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp){
+        if(!"com.android.dialer".equals(lp.packageName)||!lp.packageName.equals(lp.processName))return;
+        try{
+            ClassLoader cl=lp.classLoader;
+            Class<?> extender=XposedHelpers.findClass("com.android.dialer.binary.aosp.AospDialerApplication$1",cl);
+            Class<?> loaderClass=XposedHelpers.findClass(BASE+"NearbyPlacesCursorLoader",cl);
+            Class<?> wrapper=XposedHelpers.findClass(BASE+"NearbyPlacesCursor",cl);
+            Class<?> legacyProvider=XposedHelpers.findClass("com.android.dialer.lookup.LookupProvider",cl);
+            Class<?> builder=XposedHelpers.findClass("com.android.dialer.lookup.ContactBuilder",cl);
+            Class<?> names=XposedHelpers.findClass("com.android.dialer.lookup.ContactBuilder$Name",cl);
+            Class<?> numbers=XposedHelpers.findClass("com.android.dialer.lookup.ContactBuilder$PhoneNumber",cl);
+            Method concrete=null;
+            for(Method m:loaderClass.getDeclaredMethods())
+                if(m.getName().equals("loadInBackground")&&m.getParameterCount()==0&&m.getReturnType()==Cursor.class)concrete=m;
+            if(concrete==null)throw new NoSuchMethodException("Cursor loadInBackground");
+            // Install the loading hook before making the disabled feature visible.
+            XposedBridge.hookMethod(concrete,new XC_MethodHook(){
+                @Override protected void beforeHookedMethod(MethodHookParam p){
+                    if(!installed)return;
+                    CursorLoader loader=(CursorLoader)p.thisObject;
+                    MatrixCursor rows=new MatrixCursor(COLS);
+                    try{
+                        Context c=loader.getContext();
+                        long dir=XposedHelpers.getLongField(loader,"directoryId");
+                        // The directory list can be empty on contact-only devices.
+                        if(dir==Long.MAX_VALUE)dir=2L;
+                        Bundle st=status(c);
+                        boolean active=st!=null&&st.getBoolean("enabled")&&Settings.System.getInt(c.getContentResolver(),"enable_forward_lookup",1)!=0;
+                        Uri uri=loader.getUri();
+                        String q=uri==null?"":uri.getLastPathSegment();
+                        if(active&&q!=null&&queryAllowed(q,st.getBoolean("prefix",true))){
+                            Thread.sleep(650);
+                            if(!loader.isLoadInBackgroundCanceled()){
+                                Location loc=location(c);
+                                if(loc==null)log("No recent location; enable device location and open Maps briefly");
+                                else if(!loader.isLoadInBackgroundCanceled()){
+                                    Bundle args=new Bundle();args.putString("query",q);
+                                    args.putDouble("lat",loc.getLatitude());args.putDouble("lon",loc.getLongitude());
+                                    Bundle result=c.getContentResolver().call(BRIDGE,"search",null,args);
+                                    if(result!=null){
+                                        String state=result.getString("status","unknown");
+                                        if("ok".equals(state)&&!loader.isLoadInBackgroundCanceled()){
+                                            JSONArray json=new JSONArray(result.getString("rows","[]"));
+                                            for(int i=0;i<json.length()&&i<3;i++){
+                                                JSONObject r=json.getJSONObject(i);
+                                                String name=r.getString("name"),phone=r.getString("phone"),address=r.optString("address","");
+                                                String lookup=lookupFragment(builder,names,numbers,name,phone);
+                                                rows.addRow(new Object[]{i+1L,0,"Google Maps · "+address,phone,name,0L,null,lookup,0,i+1L,"vnd.android.cursor.item/phone_v2",name});
+                                            }
+                                            log("Nearby results: "+rows.getCount());
+                                        }else if(!"ok".equals(state))log("Search status: "+state);
+                                    }
+                                }
+                            }
+                        }
+                        p.setResult(XposedHelpers.callStaticMethod(wrapper,"newInstance",c,rows,dir));
+                    }catch(Throwable t){
+                        rows.close();
+                        // Returning null is supported by the stock loader. Avoid falling back to the obsolete service.
+                        p.setResult(null);log("Loader failure: "+t.getClass().getSimpleName());
+                    }
+                }
+            });
+            XposedHelpers.findAndHookMethod(extender,"getContentUri",new XC_MethodHook(){
+                @Override protected void afterHookedMethod(MethodHookParam p){if(installed)p.setResult(LEGACY);}
+            });
+            XposedHelpers.findAndHookMethod(extender,"isEnabled",Context.class,new XC_MethodHook(){
+                @Override protected void afterHookedMethod(MethodHookParam p){if(installed)p.setResult(enabled((Context)p.args[0]));}
+            });
+            // Suppress the separate legacy nearby directory query; the new loader uses our isolated service.
+            XposedHelpers.findAndHookMethod(legacyProvider,"query",Uri.class,String[].class,String.class,String[].class,String.class,new XC_MethodHook(){
+                @Override protected void beforeHookedMethod(MethodHookParam p){
+                    if(!installed)return;
+                    Uri u=(Uri)p.args[0];
+                    if(u==null||!LEGACY.getAuthority().equals(u.getAuthority())||u.getPathSegments().isEmpty()||!"nearby".equals(u.getPathSegments().get(0)))return;
+                    Context c=(Context)XposedHelpers.callMethod(p.thisObject,"getContext");
+                    if(c!=null&&enabled(c))p.setResult(new MatrixCursor(p.args[1]==null?COLS:(String[])p.args[1]));
+                }
+            });
+            installed=true;log("Hooks installed (AOSP Dialer 19.0)");
+        }catch(Throwable t){installed=false;log("Unsupported build or hook failure: "+t.getClass().getSimpleName());}
+    }
+    static boolean queryAllowed(String q,boolean prefix){
+        if(prefix&&!q.regionMatches(true,0,"places:",0,7))return false;
+        String s=q.regionMatches(true,0,"places:",0,7)?q.substring(7).trim():q.trim();
+        return s.length()>=3&&s.length()<=80&&s.matches("(?s).*\\p{L}.*");
+    }
+    private static String lookupFragment(Class<?> builder,Class<?> names,Class<?> numbers,String name,String phone){
+        try{
+            int directoryType=XposedHelpers.getStaticIntField(builder,"FORWARD_LOOKUP");
+            Object b=XposedHelpers.newInstance(builder,directoryType,phone,phone);
+            XposedHelpers.callMethod(b,"setName",XposedHelpers.callStaticMethod(names,"createDisplayName",name));
+            XposedHelpers.callMethod(b,"addPhoneNumber",XposedHelpers.callStaticMethod(numbers,"createMainNumber",phone));
+            XposedHelpers.callMethod(b,"setIsBusiness",true);
+            Object info=XposedHelpers.callMethod(b,"build");
+            Uri u=(Uri)XposedHelpers.getObjectField(info,"lookupUri");
+            if(u!=null&&u.getEncodedFragment()!=null)return u.getEncodedFragment();
+        }catch(Throwable e){log("Encoded contact unavailable: "+e.getClass().getSimpleName());}
+        // Minimal encoded contact without storing a contact in the user's address book.
+        try{
+            JSONObject content=new JSONObject().put("vnd.android.cursor.item/name",new JSONObject().put("data1",name))
+                .put("vnd.android.cursor.item/phone_v2",new JSONObject().put("data1",phone).put("data2",0));
+            return Uri.encode(new JSONObject().put("display_name",name).put("display_name_source",30).put("vnd.android.cursor.item/contact",content).toString());
+        }catch(Exception ignored){return "";}
+    }
+    private static Location location(Context c){
+        if(c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED&&
+           c.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)!=PackageManager.PERMISSION_GRANTED)return null;
+        LocationManager lm=c.getSystemService(LocationManager.class);
+        if(lm==null||!lm.isLocationEnabled())return null;
+        Location best=null;
+        for(String provider:lm.getProviders(true)){
+            try{
+                Location l=lm.getLastKnownLocation(provider);
+                if(l!=null&&(best==null||l.getElapsedRealtimeNanos()>best.getElapsedRealtimeNanos()))best=l;
+            }catch(Exception ignored){}
+        }
+        if(best!=null&&SystemClock.elapsedRealtimeNanos()-best.getElapsedRealtimeNanos()<TimeUnit.MINUTES.toNanos(15))return best;
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            CancellationSignal cancel=new CancellationSignal();
+            try{
+                String provider=lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)?LocationManager.NETWORK_PROVIDER:LocationManager.GPS_PROVIDER;
+                CountDownLatch latch=new CountDownLatch(1);AtomicReference<Location> ref=new AtomicReference<>();
+                lm.getCurrentLocation(provider,cancel,Runnable::run,l->{ref.set(l);latch.countDown();});
+                latch.await(3,TimeUnit.SECONDS);return ref.get();
+            }catch(Exception ignored){return null;}finally{cancel.cancel();}
+        }
+        return null;
+    }
+}
