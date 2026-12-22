@@ -12,6 +12,8 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.SystemClock;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.widget.TextView;
 import java.lang.reflect.Method;
@@ -32,9 +34,14 @@ public final class DialerHook implements IXposedHookLoadPackage {
     private static final String[] COLS={"_id","data2","data3","data1","display_name","photo_id","photo_thumb_uri","lookup","carrier_presence","contact_id","mimetype","sort_key"};
     private static final String BASE="com.android.dialer.searchfragment.nearbyplaces.";
     private volatile boolean installed=false;
-    private static void log(String s){XposedBridge.log("DialerPlaces: "+s);}
+    private static void log(String s){XposedBridge.log("DialerPlaces: "+s);android.util.Log.i("DialerPlaces",s);}
     private static Bundle status(Context c){
-        try{return c.getContentResolver().call(BRIDGE,"status",null,null);}catch(Throwable e){return null;}
+        try{
+            Bundle b=c.getContentResolver().call(BRIDGE,"status",null,null);
+            if(b==null)log("Bridge status: null");
+            else log("Bridge status: enabled="+b.getBoolean("enabled")+" prefix="+b.getBoolean("prefix"));
+            return b;
+        }catch(Throwable e){log("Bridge status failure: "+e.getClass().getSimpleName());return null;}
     }
     private static boolean enabled(Context c){
         Bundle b=status(c);
@@ -47,6 +54,8 @@ public final class DialerHook implements IXposedHookLoadPackage {
             Class<?> extender=XposedHelpers.findClass("com.android.dialer.binary.aosp.AospDialerApplication$1",cl);
             Class<?> loaderClass=XposedHelpers.findClass(BASE+"NearbyPlacesCursorLoader",cl);
             Class<?> wrapper=XposedHelpers.findClass(BASE+"NearbyPlacesCursor",cl);
+            Class<?> fragment=XposedHelpers.findClass("com.android.dialer.searchfragment.list.NewSearchFragment",cl);
+            Class<?> callType=XposedHelpers.findClass("com.android.dialer.callintent.CallInitiationType$Type",cl);
             Class<?> legacyProvider=XposedHelpers.findClass("com.android.dialer.lookup.LookupProvider",cl);
             Class<?> builder=XposedHelpers.findClass("com.android.dialer.lookup.ContactBuilder",cl);
             Class<?> names=XposedHelpers.findClass("com.android.dialer.lookup.ContactBuilder$Name",cl);
@@ -59,6 +68,7 @@ public final class DialerHook implements IXposedHookLoadPackage {
             XposedBridge.hookMethod(concrete,new XC_MethodHook(){
                 @Override protected void beforeHookedMethod(MethodHookParam p){
                     if(!installed)return;
+                    log("Nearby loader entered");
                     CursorLoader loader=(CursorLoader)p.thisObject;
                     MatrixCursor rows=new MatrixCursor(COLS);
                     try{
@@ -70,15 +80,19 @@ public final class DialerHook implements IXposedHookLoadPackage {
                         boolean active=st!=null&&st.getBoolean("enabled")&&Settings.System.getInt(c.getContentResolver(),"enable_forward_lookup",1)!=0;
                         Uri uri=loader.getUri();
                         String q=uri==null?"":uri.getLastPathSegment();
-                        if(active&&q!=null&&queryAllowed(q,st.getBoolean("prefix",true))){
+                        boolean eligible=active&&q!=null&&queryAllowed(q,st.getBoolean("prefix",true));
+                        log("Loader gate: active="+active+" eligible="+eligible);
+                        if(eligible){
                             Thread.sleep(650);
                             if(!loader.isLoadInBackgroundCanceled()){
                                 Location loc=location(c);
                                 if(loc==null)log("No recent location; enable device location and open Maps briefly");
                                 else if(!loader.isLoadInBackgroundCanceled()){
+                                    log("Location available; calling search service");
                                     Bundle args=new Bundle();args.putString("query",q);
                                     args.putDouble("lat",loc.getLatitude());args.putDouble("lon",loc.getLongitude());
                                     Bundle result=c.getContentResolver().call(BRIDGE,"search",null,args);
+                                    if(result==null)log("Search service returned null");
                                     if(result!=null){
                                         String state=result.getString("status","unknown");
                                         if("ok".equals(state)&&!loader.isLoadInBackgroundCanceled()){
@@ -109,6 +123,25 @@ public final class DialerHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(extender,"isEnabled",Context.class,new XC_MethodHook(){
                 @Override protected void afterHookedMethod(MethodHookParam p){if(installed)p.setResult(enabled((Context)p.args[0]));}
             });
+            // Direct loader URI hook avoids relying on a tiny extender getter that ART may inline.
+            XposedHelpers.findAndHookMethod(loaderClass,"getContentUri",Context.class,String.class,new XC_MethodHook(){
+                @Override protected void beforeHookedMethod(MethodHookParam p){
+                    if(installed){String q=(String)p.args[1];p.setResult(LEGACY.buildUpon().appendPath(q==null?"":q).appendQueryParameter("limit","3").build());log("Nearby loader URI set");}
+                }
+            });
+            // Alternate trigger: the original method checks *fine* permission only and may inline isEnabled().
+            // Use actual OS-granted fine OR coarse location; do not alter Android permissions.
+            // The normal contact search, directories, and loader/cursor delivery remain native.
+            XposedHelpers.findAndHookMethod(fragment,"loadNearbyPlacesCursor",new XC_MethodHook(){
+                @Override protected void beforeHookedMethod(MethodHookParam p){ schedule(p, false); }
+            });
+            // Fallback for an inlined native loadNearbyPlacesCursor call from setQuery.
+            XposedHelpers.findAndHookMethod(fragment,"setQuery",String.class,callType,new XC_MethodHook(){
+                @Override protected void afterHookedMethod(MethodHookParam p){ schedule(p, true); }
+            });
+            XposedHelpers.findAndHookMethod(fragment,"onCreateLoader",int.class,Bundle.class,new XC_MethodHook(){
+                @Override protected void afterHookedMethod(MethodHookParam p){if(installed&&((Integer)p.args[0])==1)log("Native nearby loader created");}
+            });
             // Suppress the separate legacy nearby directory query; the new loader uses our isolated service.
             XposedHelpers.findAndHookMethod(legacyProvider,"query",Uri.class,String[].class,String.class,String[].class,String.class,new XC_MethodHook(){
                 @Override protected void beforeHookedMethod(MethodHookParam p){
@@ -121,6 +154,31 @@ public final class DialerHook implements IXposedHookLoadPackage {
             });
             installed=true;log("Hooks installed (AOSP Dialer 19.0)");
         }catch(Throwable t){installed=false;log("Unsupported build or hook failure: "+t.getClass().getSimpleName());}
+    }
+    private void schedule(XC_MethodHook.MethodHookParam p,boolean fallback){
+        if(!installed)return;
+        try{
+            Object f=p.thisObject;
+            Context c=(Context)XposedHelpers.callMethod(f,"getContext");
+            if(c==null)return;
+            if(XposedHelpers.getObjectField(f,"adapter")==null)return;
+            boolean fine=c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED;
+            boolean coarse=c.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)==PackageManager.PERMISSION_GRANTED;
+            Bundle b=status(c);
+            int forward=Settings.System.getInt(c.getContentResolver(),"enable_forward_lookup",1);
+            log((fallback?"Query fallback":"Search trigger")+": fine="+fine+" coarse="+coarse+" forward="+forward);
+            if(b==null||!b.getBoolean("enabled")||forward==0||(!fine&&!coarse))return;
+            String q=(String)XposedHelpers.getObjectField(f,"query");
+            Runnable run=(Runnable)XposedHelpers.getObjectField(f,"loadNearbyPlacesRunnable");
+            if(run==null)return;
+            Handler h=(Handler)XposedHelpers.callStaticMethod(XposedHelpers.findClass("com.android.dialer.common.concurrent.ThreadUtil",f.getClass().getClassLoader()),"getUiThreadHandler");
+            h.removeCallbacks(run);
+            boolean eligible=q!=null&&queryAllowed(q,b.getBoolean("prefix",true));
+            // Even an ineligible query restarts the loader to clear old rows; it does not send a request.
+            h.postDelayed(run,eligible?450:0);
+            log("Native nearby loader scheduled; eligible="+eligible);
+            if(!fallback)p.setResult(null);
+        }catch(Throwable e){log("Search trigger failure: "+e.getClass().getSimpleName());}
     }
     static boolean queryAllowed(String q,boolean prefix){
         if(prefix&&!q.regionMatches(true,0,"places:",0,7))return false;

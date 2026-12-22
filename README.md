@@ -1,4 +1,4 @@
-# DialerPlaces 1.0.0-alpha1
+# DialerPlaces 1.0.0-alpha2
 
 Experimental personal-use LSPosed module for the supplied AOSP Dialer 19.0 (versionCode 250000). This is a source project, not a tested APK. It reuses the existing open-source dialer nearby results UI and targets only com.android.dialer. Google Maps is the source of the new place results. No proprietary Google Phone artwork or code is included.
 
@@ -28,3 +28,6 @@ By default, only queries explicitly prefixed with places: are eligible for exter
 
 ## Implementation
 The supplied APK contains AospDialerApplication$1 with isEnabled returning false and getContentUri returning null. This module reconnects the nearby loader, uses Places Text Search (New), and creates MatrixCursor rows in the exact 12-column DATA_PROJECTION observed in the APK. The existing NearbyPlacesCursor and NearbyPlaceViewHolder render those rows and the existing click logic handles calling. The older directory query is suppressed only when the module is active to avoid sending duplicate legacy queries. Google Maps textual attribution appears at the beginning of the compact business address line.
+
+## Alpha 2 diagnostics
+Native search scheduling now accepts granted approximate or precise location and works around the disabled/inlined extender gate. The API test button runs a standalone, explicitly typed business+city search (no device location), counts against the same caps, and reports HTTP status and result counts. Logs now include bridge status, location permission booleans, scheduling, loader entry and HTTP response status, with no key, query or coordinates. The usage counter refreshes on resume. SDK setup action updated to v4.
