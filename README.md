@@ -1,4 +1,4 @@
-# DialerPlaces 1.0.0-alpha3
+# DialerPlaces 1.0.0-alpha4
 
 Experimental personal-use LSPosed module for the supplied AOSP Dialer 19.0 (versionCode 250000). This is a source project, not a tested APK. It reuses the existing open-source dialer nearby results UI and targets only com.android.dialer. Google Maps is the source of the new place results. No proprietary Google Phone artwork or code is included.
 
@@ -34,3 +34,6 @@ Native search scheduling now accepts granted approximate or precise location and
 
 ## Alpha 3
 Supports the older DialtactsActivity / RegularSearchFragment lookup path through LookupProvider.query. Alpha 2 logs showed successful bridge calls but no new search fragment callbacks. Alpha 3 returns results in the legacy projection and retains the newer cursor path. Corrected the SettingsActivity variable shadowing build failure. Look for Legacy nearby provider query, Legacy query gate, Legacy nearby results, or Legacy search status in logs.
+
+## Alpha 4: Google Maps action
+Long-press a nearby business result and select Open in Google Maps. Normal taps still call; regular contact behavior is unchanged. The same Text Search request now includes the Place ID; the map URL uses this ID for the exact location, with business name and address as fallback. No additional Places request is made on opening Maps. If Maps is not installed, the URL is opened with another available handler. Only current result cursors carry the Place ID and address. The new UI action needs on-device testing; the legacy search backend is otherwise unchanged.

@@ -32,7 +32,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class DialerHook implements IXposedHookLoadPackage {
     private static final Uri BRIDGE=Uri.parse("content://com.harphere.dialerplaces.search");
     private static final Uri LEGACY=Uri.parse("content://com.android.dialer.lookup/nearby");
-    private static final String[] COLS={"_id","data2","data3","data1","display_name","photo_id","photo_thumb_uri","lookup","carrier_presence","contact_id","mimetype","sort_key"};
+    private static final String[] COLS={"_id","data2","data3","data1","display_name","photo_id","photo_thumb_uri","lookup","carrier_presence","contact_id","mimetype","sort_key","dialerplaces_place_id"};
     private static final String BASE="com.android.dialer.searchfragment.nearbyplaces.";
     private volatile boolean installed=false;
     private final AtomicLong legacyGeneration=new AtomicLong();
@@ -104,7 +104,7 @@ public final class DialerHook implements IXposedHookLoadPackage {
                                                 JSONObject r=json.getJSONObject(i);
                                                 String name=r.getString("name"),phone=r.getString("phone"),address=r.optString("address","");
                                                 String lookup=lookupFragment(builder,names,numbers,name,phone);
-                                                rows.addRow(new Object[]{i+1L,0,"Google Maps · "+address,phone,name,0L,null,lookup,0,i+1L,"vnd.android.cursor.item/phone_v2",name});
+                                                rows.addRow(new Object[]{i+1L,0,"Google Maps · "+address,phone,name,0L,null,lookup,0,i+1L,"vnd.android.cursor.item/phone_v2",name,r.optString("placeId","")});
                                             }
                                             log("Nearby results: "+rows.getCount());
                                         }else if(!"ok".equals(state))log("Search status: "+state);
@@ -163,6 +163,9 @@ public final class DialerHook implements IXposedHookLoadPackage {
                         Class<?> projectionClass=XposedHelpers.findClass("com.android.contacts.common.list.PhoneNumberListAdapter$PhoneQuery",cl);
                         columns=(String[])XposedHelpers.getStaticObjectField(projectionClass,"PROJECTION_PRIMARY");
                     }catch(Throwable ignored){log("Using verified legacy projection fallback");}
+                    // Append module-only metadata. Existing Dialer projection indices stay unchanged.
+                    columns=java.util.Arrays.copyOf(columns,columns.length+1);
+                    columns[columns.length-1]="dialerplaces_place_id";
                     MatrixCursor rows=new MatrixCursor(columns);
                     // Never fall through into the discontinued Google endpoint when our module is enabled.
                     p.setResult(rows);
@@ -210,6 +213,7 @@ public final class DialerHook implements IXposedHookLoadPackage {
                                     case "lookup":data[k]=lookup;break;
                                     case "photo_id":data[k]=0L;break;
                                     case "mimetype":data[k]="vnd.android.cursor.item/phone_v2";break;
+                                    case "dialerplaces_place_id":data[k]=row.optString("placeId","");break;
                                     default:data[k]=null;
                                 }
                             }
@@ -220,6 +224,9 @@ public final class DialerHook implements IXposedHookLoadPackage {
                 }
             });
             installed=true;log("Hooks installed (AOSP Dialer 19.0)");
+            // Optional UI enhancement: independent failure must never disable working search.
+            try{MapsAction.install(cl);log("Maps action hooks installed");}
+            catch(Throwable t){log("Maps action hook failure: "+t.getClass().getSimpleName());}
         }catch(Throwable t){installed=false;log("Unsupported build or hook failure: "+t.getClass().getSimpleName());}
     }
     private void schedule(XC_MethodHook.MethodHookParam p,boolean fallback){

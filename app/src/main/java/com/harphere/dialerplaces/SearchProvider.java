@@ -64,7 +64,7 @@ public final class SearchProvider extends ContentProvider {
             conn.setRequestProperty("X-Goog-Api-Key",key);
             conn.setRequestProperty("X-Android-Package",c.getPackageName());
             conn.setRequestProperty("X-Android-Cert",Config.fingerprint(c));
-            conn.setRequestProperty("X-Goog-FieldMask","places.displayName,places.formattedAddress,places.internationalPhoneNumber,places.nationalPhoneNumber,places.attributions");
+            conn.setRequestProperty("X-Goog-FieldMask","places.id,places.displayName,places.formattedAddress,places.internationalPhoneNumber,places.nationalPhoneNumber,places.attributions");
             try(java.io.OutputStream out=conn.getOutputStream()){ out.write(payload.toString().getBytes(StandardCharsets.UTF_8)); }
             int code=conn.getResponseCode();
             android.util.Log.i("DialerPlaces","Places HTTP status: "+code);
@@ -87,7 +87,7 @@ public final class SearchProvider extends ContentProvider {
                 JSONArray attributions=p.optJSONArray("attributions");
                 // No third-party attribution links in the compact native row; skip such results.
                 if(attributions!=null && attributions.length()>0)continue;
-                rows.put(new JSONObject().put("name",name).put("phone",phone).put("address",address));
+                rows.put(new JSONObject().put("name",name).put("phone",phone).put("address",address).put("placeId",p.optString("id","")));
             }
             Bundle b=result("ok");b.putString("rows",rows.toString());b.putInt("count",rows.length());b.putInt("rawCount",places==null?0:places.length());return b;
         }catch(Exception e){return result("network or configuration error");}
