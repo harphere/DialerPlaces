@@ -20,6 +20,7 @@ import java.lang.reflect.Method;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -34,6 +35,8 @@ public final class DialerHook implements IXposedHookLoadPackage {
     private static final String[] COLS={"_id","data2","data3","data1","display_name","photo_id","photo_thumb_uri","lookup","carrier_presence","contact_id","mimetype","sort_key"};
     private static final String BASE="com.android.dialer.searchfragment.nearbyplaces.";
     private volatile boolean installed=false;
+    private final AtomicLong legacyGeneration=new AtomicLong();
+    private static final String[] LEGACY_COLS={"_id","data2","data3","data1","contact_id","lookup","photo_id","display_name","photo_thumb_uri","carrier_presence"};
     private static void log(String s){XposedBridge.log("DialerPlaces: "+s);android.util.Log.i("DialerPlaces",s);}
     private static Bundle status(Context c){
         try{
@@ -142,14 +145,78 @@ public final class DialerHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(fragment,"onCreateLoader",int.class,Bundle.class,new XC_MethodHook(){
                 @Override protected void afterHookedMethod(MethodHookParam p){if(installed&&((Integer)p.args[0])==1)log("Native nearby loader created");}
             });
-            // Suppress the separate legacy nearby directory query; the new loader uses our isolated service.
+            // Older DialtactsActivity/RegularSearchFragment uses this provider directly.
+            // The newer loader calls the isolated bridge itself, not this provider, so it
+            // never needs the legacy cursor format.
             XposedHelpers.findAndHookMethod(legacyProvider,"query",Uri.class,String[].class,String.class,String[].class,String.class,new XC_MethodHook(){
                 @Override protected void beforeHookedMethod(MethodHookParam p){
                     if(!installed)return;
                     Uri u=(Uri)p.args[0];
                     if(u==null||!LEGACY.getAuthority().equals(u.getAuthority())||u.getPathSegments().isEmpty()||!"nearby".equals(u.getPathSegments().get(0)))return;
+                    log("Legacy nearby provider query");
                     Context c=(Context)XposedHelpers.callMethod(p.thisObject,"getContext");
-                    if(c!=null&&enabled(c))p.setResult(new MatrixCursor(p.args[1]==null?COLS:(String[])p.args[1]));
+                    if(c==null)return;
+                    Bundle st=status(c);
+                    if(st==null||!st.getBoolean("enabled")||Settings.System.getInt(c.getContentResolver(),"enable_forward_lookup",1)==0)return;
+                    String[] columns=LEGACY_COLS;
+                    try{
+                        Class<?> projectionClass=XposedHelpers.findClass("com.android.contacts.common.list.PhoneNumberListAdapter$PhoneQuery",cl);
+                        columns=(String[])XposedHelpers.getStaticObjectField(projectionClass,"PROJECTION_PRIMARY");
+                    }catch(Throwable ignored){log("Using verified legacy projection fallback");}
+                    MatrixCursor rows=new MatrixCursor(columns);
+                    // Never fall through into the discontinued Google endpoint when our module is enabled.
+                    p.setResult(rows);
+                    long generation=legacyGeneration.incrementAndGet();
+                    try{
+                        String q=u.getPathSegments().size()>1?u.getLastPathSegment():"";
+                        boolean eligible=q!=null&&queryAllowed(q,st.getBoolean("prefix",true));
+                        log("Legacy query gate: eligible="+eligible);
+                        if(!eligible)return;
+                        if(Looper.myLooper()==Looper.getMainLooper()){log("Legacy query unexpectedly on main thread; skipping");return;}
+                        Thread.sleep(650);
+                        if(generation!=legacyGeneration.get())return;
+                        Location loc=location(c);
+                        if(loc==null){log("Legacy query: no recent location");return;}
+                        if(generation!=legacyGeneration.get())return;
+                        Bundle args=new Bundle();args.putString("query",q);args.putDouble("lat",loc.getLatitude());args.putDouble("lon",loc.getLongitude());
+                        log("Legacy query: location available; calling search service");
+                        Bundle result=c.getContentResolver().call(BRIDGE,"search",null,args);
+                        // In-flight requests may cause a rate refusal. Retry only that refusal,
+                        // which has not consumed a request, and only if the query is still current.
+                        for(int attempt=0;result!=null&&"rate".equals(result.getString("status"))&&attempt<5;attempt++){
+                            Thread.sleep(1000);
+                            if(generation!=legacyGeneration.get())return;
+                            result=c.getContentResolver().call(BRIDGE,"search",null,args);
+                        }
+                        if(generation!=legacyGeneration.get())return;
+                        if(result==null){log("Legacy search service returned null");return;}
+                        String state=result.getString("status","unknown");
+                        if(!"ok".equals(state)){log("Legacy search status: "+state);return;}
+                        JSONArray json=new JSONArray(result.getString("rows","[]"));
+                        int limit=3;
+                        try{String raw=u.getQueryParameter("limit");if(raw!=null&&Integer.parseInt(raw)>0)limit=Math.min(3,Integer.parseInt(raw));}catch(NumberFormatException ignored){}
+                        for(int i=0;i<json.length()&&i<limit;i++){
+                            JSONObject row=json.getJSONObject(i);
+                            String name=row.getString("name"),phone=row.getString("phone"),address=row.optString("address","");
+                            String lookup=lookupFragment(builder,names,numbers,name,phone);
+                            Object[] data=new Object[columns.length];
+                            for(int k=0;k<columns.length;k++){
+                                switch(columns[k]){
+                                    case "_id":case "contact_id":data[k]=i+1L;break;
+                                    case "data2":case "carrier_presence":data[k]=0;break;
+                                    case "data3":data[k]="Google Maps · "+address;break;
+                                    case "data1":data[k]=phone;break;
+                                    case "display_name":case "display_name_alt":case "sort_key":data[k]=name;break;
+                                    case "lookup":data[k]=lookup;break;
+                                    case "photo_id":data[k]=0L;break;
+                                    case "mimetype":data[k]="vnd.android.cursor.item/phone_v2";break;
+                                    default:data[k]=null;
+                                }
+                            }
+                            rows.addRow(data);
+                        }
+                        log("Legacy nearby results: "+rows.getCount());
+                    }catch(Throwable e){log("Legacy query failure: "+e.getClass().getSimpleName());}
                 }
             });
             installed=true;log("Hooks installed (AOSP Dialer 19.0)");

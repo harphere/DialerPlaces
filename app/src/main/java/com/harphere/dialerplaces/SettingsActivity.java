@@ -12,7 +12,7 @@ public final class SettingsActivity extends Activity {
     private void refreshUsage(){if(usage!=null)usage.setText("Used this UTC month: "+Config.used(this)+" • daily hard cap: 30 requests");}
     @Override protected void onResume(){super.onResume();refreshUsage();}
     @Override public void onCreate(Bundle savedInstanceState){
-    super.onCreate(savedInstanceState);
+        super.onCreate(savedInstanceState);
         getWindow().setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE,android.view.WindowManager.LayoutParams.FLAG_SECURE);
         SharedPreferences p=Config.prefs(this);
         ScrollView scroll=new ScrollView(this);
